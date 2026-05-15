@@ -3,6 +3,7 @@ import math
 import numpy as np
 
 import cereal.messaging as messaging
+from cereal import log
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from openpilot.common.constants import ACCELERATION_DUE_TO_GRAVITY, CV
 from openpilot.common.filter_simple import FirstOrderFilter
@@ -30,6 +31,12 @@ _A_TOTAL_MAX_BP = [20., 40.]
 A_LAT_REG_MAX = 3.0       # m/s², ISO 11270 ceiling
 A_CURVE_MIN_DECEL = -3.5  # m/s², floor for curve-driven decel
 CURVE_MIN_LOOKAHEAD = 5.0  # m, ignore plan points closer than this (gradient boundary noise)
+
+# Plan-uncertainty speed limit (chill personality only): slow toward future points
+# where the model is unsure about its predicted velocity. Pessimistic k-sigma quantile
+# of the velocity MDN, fed through the same back-solve as curves.
+A_UNCERTAINTY_MIN_DECEL = -3.5  # m/s², matches curve floor
+UNCERTAINTY_K_SIGMA = 2.0       # confidence level for the pessimistic velocity quantile
 
 def get_max_accel(v_ego):
   return np.interp(v_ego, A_CRUISE_MAX_BP, A_CRUISE_MAX_VALS)
@@ -95,6 +102,38 @@ def limit_accel_in_curves(model_msg, v_ego, roll):
   return max(float(np.min(a_required)), A_CURVE_MIN_DECEL)
 
 
+def limit_accel_under_uncertainty(model_msg, v_ego):
+  """
+  Use the model's own plan-head velocity uncertainty to slow toward future
+  points where it's unsure how fast it will be going. For each plan point i,
+  take the k-sigma pessimistic velocity (velocity.x[i] - k*velocity.xStd[i])
+  as v_max[i], then back-solve the required decel kinematically to be at v_max[i]
+  by distance position.x[i]. Returns the most aggressive (most negative) decel,
+  floored at A_UNCERTAINTY_MIN_DECEL.
+
+  Side effect: naturally slows for curves, bimodal stop/go scenarios, ambiguous
+  merges, and anything else that widens the MDN. Returns 0.0 (no cap) on
+  unusable inputs so the filter downstream has a clean baseline.
+  """
+  if (len(model_msg.position.x) != ModelConstants.IDX_N or
+      len(model_msg.velocity.x) != ModelConstants.IDX_N or
+      len(model_msg.velocity.xStd) != ModelConstants.IDX_N or
+      not np.isfinite(v_ego)):
+    return 0.0
+
+  x = np.array(model_msg.position.x)
+  v_pred = np.array(model_msg.velocity.x)
+  v_std = np.array(model_msg.velocity.xStd)
+
+  v_max = np.maximum(v_pred - UNCERTAINTY_K_SIGMA * v_std, 0.0)
+
+  d = np.maximum(x, 1.0)
+  a_required = (v_max ** 2 - v_ego ** 2) / (2.0 * d)
+  a_required = np.minimum(a_required, 0.0)
+
+  return max(float(np.min(a_required)), A_UNCERTAINTY_MIN_DECEL)
+
+
 class LongitudinalPlanner:
   def __init__(self, CP, init_v=0.0, init_a=0.0, dt=DT_MDL):
     self.CP = CP
@@ -106,6 +145,7 @@ class LongitudinalPlanner:
     self.a_desired = init_a
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.curve_a_filter = FirstOrderFilter(0.0, 0.3, self.dt)
+    self.uncertainty_a_filter = FirstOrderFilter(0.0, 0.5, self.dt)
     self.prev_accel_clip = [ACCEL_MIN, ACCEL_MAX]
     self.output_a_target = 0.0
     self.output_should_stop = False
@@ -163,6 +203,7 @@ class LongitudinalPlanner:
     if reset_state:
       self.v_desired_filter.x = v_ego
       self.curve_a_filter.x = 0.0
+      self.uncertainty_a_filter.x = 0.0
       # Clip aEgo to cruise limits to prevent large accelerations when becoming active
       self.a_desired = np.clip(sm['carState'].aEgo, accel_clip[0], accel_clip[1])
 
@@ -216,6 +257,10 @@ class LongitudinalPlanner:
     output_a_target_curve = self.curve_a_filter.update(limit_accel_in_curves(sm['modelV2'], v_ego, sm['liveParameters'].roll))
     if output_a_target_curve < -0.05 and output_a_target_curve < output_a_target:
       output_a_target = output_a_target_curve
+
+    output_a_target_unc = self.uncertainty_a_filter.update(limit_accel_under_uncertainty(sm['modelV2'], v_ego))
+    if output_a_target_unc < -0.05 and output_a_target_unc < output_a_target:
+      output_a_target = output_a_target_unc
 
     for idx in range(2):
       accel_clip[idx] = np.clip(accel_clip[idx], self.prev_accel_clip[idx] - 0.05, self.prev_accel_clip[idx] + 0.05)

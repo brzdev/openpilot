@@ -3,7 +3,6 @@ import math
 import numpy as np
 
 import cereal.messaging as messaging
-from cereal import log
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from openpilot.common.constants import ACCELERATION_DUE_TO_GRAVITY, CV
 from openpilot.common.filter_simple import FirstOrderFilter
@@ -32,11 +31,12 @@ A_LAT_REG_MAX = 3.0       # m/s², ISO 11270 ceiling
 A_CURVE_MIN_DECEL = -3.5  # m/s², floor for curve-driven decel
 CURVE_MIN_LOOKAHEAD = 5.0  # m, ignore plan points closer than this (gradient boundary noise)
 
-# Plan-uncertainty speed limit (chill personality only): slow toward future points
-# where the model is unsure about its predicted velocity. Pessimistic k-sigma quantile
-# of the velocity MDN, fed through the same back-solve as curves.
-A_UNCERTAINTY_MIN_DECEL = -3.5  # m/s², matches curve floor
-UNCERTAINTY_K_SIGMA = 2.0       # confidence level for the pessimistic velocity quantile
+# Plan-uncertainty speed limit: slow toward future points where the model is unsure
+# about its predicted velocity. Plan head is Laplacian (xx/training/lib/loss.py),
+# so velocity.xStd is the Laplace scale b; lower-tail quantile v - k·b has tail
+# probability P(X ≤ μ − k·b) = ½·exp(−k) — k=1→18%, k=2→7%, k=3→2.5%.
+A_UNCERTAINTY_MIN_DECEL = -3.5
+UNCERTAINTY_K_SCALE = 2.0
 
 def get_max_accel(v_ego):
   return np.interp(v_ego, A_CRUISE_MAX_BP, A_CRUISE_MAX_VALS)
@@ -104,31 +104,25 @@ def limit_accel_in_curves(model_msg, v_ego, roll):
 
 def limit_accel_under_uncertainty(model_msg, v_ego):
   """
-  Use the model's own plan-head velocity uncertainty to slow toward future
-  points where it's unsure how fast it will be going. For each plan point i,
-  take the k-sigma pessimistic velocity (velocity.x[i] - k*velocity.xStd[i])
-  as v_max[i], then back-solve the required decel kinematically to be at v_max[i]
-  by distance position.x[i]. Returns the most aggressive (most negative) decel,
-  floored at A_UNCERTAINTY_MIN_DECEL.
-
-  Side effect: naturally slows for curves, bimodal stop/go scenarios, ambiguous
-  merges, and anything else that widens the MDN. Returns 0.0 (no cap) on
-  unusable inputs so the filter downstream has a clean baseline.
+  Use the model's plan-head velocity uncertainty to slow toward future points
+  where it's unsure how fast it will be going. For each plan point i, take the
+  pessimistic Laplace lower-tail quantile (velocity.x[i] - k·b[i]) as v_max[i],
+  then back-solve the constant decel that takes v_ego → v_max[i] over time
+  t[i]. Returns the most aggressive (most negative) decel, floored at
+  A_UNCERTAINTY_MIN_DECEL. Returns 0.0 on unusable inputs.
   """
-  if (len(model_msg.position.x) != ModelConstants.IDX_N or
-      len(model_msg.velocity.x) != ModelConstants.IDX_N or
+  if (len(model_msg.velocity.x) != ModelConstants.IDX_N or
       len(model_msg.velocity.xStd) != ModelConstants.IDX_N or
       not np.isfinite(v_ego)):
     return 0.0
 
-  x = np.array(model_msg.position.x)
   v_pred = np.array(model_msg.velocity.x)
-  v_std = np.array(model_msg.velocity.xStd)
+  v_scale = np.array(model_msg.velocity.xStd)
 
-  v_max = np.maximum(v_pred - UNCERTAINTY_K_SIGMA * v_std, 0.0)
+  v_max = np.maximum(v_pred - UNCERTAINTY_K_SCALE * v_scale, 0.0)
 
-  d = np.maximum(x, 1.0)
-  a_required = (v_max ** 2 - v_ego ** 2) / (2.0 * d)
+  t = np.maximum(np.array(ModelConstants.T_IDXS), 0.1)
+  a_required = (v_max - v_ego) / t
   a_required = np.minimum(a_required, 0.0)
 
   return max(float(np.min(a_required)), A_UNCERTAINTY_MIN_DECEL)
